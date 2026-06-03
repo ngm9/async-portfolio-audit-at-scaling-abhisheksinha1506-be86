@@ -1,67 +1,157 @@
--- Deliberately suboptimal, denormalized schema and missing indexes for high-volume trading OLTP+OLAP app
+-- =============================================================================
+-- Trading Platform – PostgreSQL Initialization Script
+-- Production-grade schema: constraints, indexes, and seed data
+-- =============================================================================
+
+-- ---------------------------------------------------------------------------
+-- Tables
+-- ---------------------------------------------------------------------------
+
 CREATE TABLE portfolios (
-    id BIGSERIAL PRIMARY KEY,
+    id    BIGSERIAL PRIMARY KEY,
     owner VARCHAR(100) NOT NULL,
-    name VARCHAR(100) NOT NULL,
+    name  VARCHAR(100) NOT NULL,
     CONSTRAINT uq_portfolio_owner_name UNIQUE (owner, name)
 );
+
 CREATE TABLE trades (
-    id BIGSERIAL PRIMARY KEY,
-    portfolio_id BIGINT NOT NULL,
-    ticker VARCHAR(16) NOT NULL,
-    side VARCHAR(8) NOT NULL,
-    amount FLOAT8 NOT NULL,
-    price FLOAT8 NOT NULL,
-    trade_time TIMESTAMP NOT NULL,
-    status VARCHAR(16) NOT NULL,
-    FOREIGN KEY(portfolio_id) REFERENCES portfolios(id) ON DELETE CASCADE
-);
-CREATE TABLE market_data (
-    id BIGSERIAL PRIMARY KEY,
-    ticker VARCHAR(16) NOT NULL,
-    trade_time TIMESTAMP NOT NULL,
-    price FLOAT8 NOT NULL,
-    volume FLOAT8 NOT NULL,
-    extra_json JSON
-);
-CREATE TABLE audit_logs (
-    id BIGSERIAL PRIMARY KEY,
-    trade_id BIGINT NOT NULL,
-    event_type VARCHAR(32) NOT NULL,
-    event_data JSON NOT NULL,
-    log_timestamp TIMESTAMP NOT NULL,
-    FOREIGN KEY(trade_id) REFERENCES trades(id) ON DELETE CASCADE
+    id           BIGSERIAL PRIMARY KEY,
+    portfolio_id BIGINT       NOT NULL,
+    ticker       VARCHAR(16)  NOT NULL,
+    side         VARCHAR(8)   NOT NULL,
+    amount       FLOAT8       NOT NULL,
+    price        FLOAT8       NOT NULL,
+    trade_time   TIMESTAMP    NOT NULL,
+    status       VARCHAR(16)  NOT NULL,
+    FOREIGN KEY (portfolio_id) REFERENCES portfolios(id) ON DELETE CASCADE
 );
 
--- Optimize queries with indexes
+CREATE TABLE market_data (
+    id         BIGSERIAL PRIMARY KEY,
+    ticker     VARCHAR(16) NOT NULL,
+    trade_time TIMESTAMP   NOT NULL,
+    price      FLOAT8      NOT NULL,
+    volume     FLOAT8      NOT NULL,
+    extra_json JSON
+);
+
+CREATE TABLE audit_logs (
+    id            BIGSERIAL PRIMARY KEY,
+    trade_id      BIGINT       NOT NULL,
+    event_type    VARCHAR(32)  NOT NULL,
+    event_data    JSON         NOT NULL,
+    log_timestamp TIMESTAMP    NOT NULL,
+    FOREIGN KEY (trade_id) REFERENCES trades(id) ON DELETE CASCADE
+);
+
+-- ---------------------------------------------------------------------------
+-- OLTP indexes – fast point lookups
+-- ---------------------------------------------------------------------------
+
+-- Portfolio → trades join (most frequent access pattern)
 CREATE INDEX idx_trades_portfolio_id ON trades(portfolio_id);
+
+-- Portfolio summary covering index: eliminates second pass for amount/time
+CREATE INDEX idx_trades_portfolio_summary
+    ON trades(portfolio_id, trade_time DESC)
+    INCLUDE (amount, ticker);
+
+-- Ticker + time lookups (market data feeds, trade history)
 CREATE INDEX idx_trades_ticker_time ON trades(ticker, trade_time DESC);
-CREATE INDEX idx_market_data_ticker_time ON market_data(ticker, trade_time DESC);
+
+-- Owner-based portfolio lookups
+CREATE INDEX idx_portfolios_owner ON portfolios(owner);
+
+-- Partial index for active/pending status filtering
+CREATE INDEX idx_trades_status_active ON trades(status)
+    WHERE status IN ('executed', 'pending');
+
+-- ---------------------------------------------------------------------------
+-- Time-series indexes (BRIN) – compact, fast range scans on large tables
+-- ---------------------------------------------------------------------------
+
+CREATE INDEX idx_market_data_ticker_time
+    ON market_data USING BRIN (trade_time)
+    WITH (pages_per_range = 128);
+
+CREATE INDEX idx_market_data_ticker_btree ON market_data(ticker, trade_time DESC);
+
 CREATE INDEX idx_audit_logs_trade_id_time ON audit_logs(trade_id, log_timestamp DESC);
--- Seed portfolios
-INSERT INTO portfolios (owner, name) VALUES ('alice', 'growth'), ('bob', 'value'), ('carol', 'daytrade');
--- Seed trades and market_data
+
+CREATE INDEX idx_audit_logs_timestamp_brin
+    ON audit_logs USING BRIN (log_timestamp)
+    WITH (pages_per_range = 128);
+
+-- ---------------------------------------------------------------------------
+-- Seed: portfolios
+-- ---------------------------------------------------------------------------
+
+INSERT INTO portfolios (owner, name)
+VALUES ('alice', 'growth'), ('bob', 'value'), ('carol', 'daytrade');
+
+-- ---------------------------------------------------------------------------
+-- Seed: 5000 trades + matching market_data rows
+-- ---------------------------------------------------------------------------
+
 DO $$
 DECLARE
-  i int;
-  p int;
-  t text;
+    i    INT;
+    p    INT;
+    t    TEXT;
+    s    TEXT;
 BEGIN
-  FOR i IN 1..5000 LOOP
-    p := (i % 3) + 1;
-    t := CASE WHEN (i % 2) = 0 THEN 'AAPL' ELSE 'GOOG' END;
-    INSERT INTO trades (portfolio_id, ticker, side, amount, price, trade_time, status) VALUES (p, t, 'buy', RANDOM()*100, RANDOM()*1000+100, NOW() - (i || ' minutes')::interval, 'executed');
-    INSERT INTO market_data (ticker, trade_time, price, volume, extra_json) VALUES (t, NOW() - (i || ' minutes')::interval, RANDOM()*1000+100, RANDOM()*1000, '{"vol": "test"}');
-  END LOOP;
+    FOR i IN 1..5000 LOOP
+        p := (i % 3) + 1;
+        t := CASE WHEN (i % 2) = 0 THEN 'AAPL' ELSE 'GOOG' END;
+        s := CASE WHEN (i % 10) = 0 THEN 'pending' ELSE 'executed' END;
+
+        INSERT INTO trades (portfolio_id, ticker, side, amount, price, trade_time, status)
+        VALUES (
+            p, t,
+            CASE WHEN (i % 2) = 0 THEN 'buy' ELSE 'sell' END,
+            ROUND((RANDOM() * 100)::NUMERIC, 4),
+            ROUND((RANDOM() * 1000 + 100)::NUMERIC, 4),
+            NOW() - (i || ' minutes')::INTERVAL,
+            s
+        );
+
+        INSERT INTO market_data (ticker, trade_time, price, volume, extra_json)
+        VALUES (
+            t,
+            NOW() - (i || ' minutes')::INTERVAL,
+            ROUND((RANDOM() * 1000 + 100)::NUMERIC, 4),
+            ROUND((RANDOM() * 1000)::NUMERIC, 4),
+            '{"source": "seed", "version": 1}'::JSON
+        );
+    END LOOP;
 END$$;
--- Seed incomplete audit logs
+
+-- ---------------------------------------------------------------------------
+-- Seed: full audit logs – one TRADE_EXECUTED log per trade (all 5000)
+-- ---------------------------------------------------------------------------
+
 DO $$
 DECLARE
-  i int;
-  e text;
+    i          INT;
+    event_type TEXT;
 BEGIN
-  FOR i IN 1..2000 LOOP
-    e := CASE WHEN (i % 2) = 0 THEN 'TRADE_EXECUTED' ELSE 'TRADE_CANCEL' END;
-    INSERT INTO audit_logs (trade_id, event_type, event_data, log_timestamp) VALUES (i, e, '{"msg": "Test log"}', NOW() - (i || ' seconds')::interval);
-  END LOOP;
+    FOR i IN 1..5000 LOOP
+        event_type := CASE
+            WHEN (i % 10) = 0 THEN 'TRADE_CANCEL'
+            ELSE 'TRADE_EXECUTED'
+        END;
+
+        INSERT INTO audit_logs (trade_id, event_type, event_data, log_timestamp)
+        VALUES (
+            i,
+            event_type,
+            json_build_object(
+                'msg',        'Seed audit event',
+                'trade_id',   i,
+                'event_type', event_type,
+                'seeded',     true
+            ),
+            NOW() - (i || ' seconds')::INTERVAL
+        );
+    END LOOP;
 END$$;
